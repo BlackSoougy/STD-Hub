@@ -2560,6 +2560,331 @@ task.spawn(function()
 end)
 
 --=============================================================
+-- CELEBRATION : anniversary Yuji + event Todo, fired as a pair
+--=============================================================
+-- Two units share one ability and one server-side synergy:
+--
+--   RedScarfSorcererAnniversary  Remotes.Towers.RedScarfSorcerer.Ability
+--   BoogieSorcererAnniversary    Remotes.Towers.BoogieSorcererAnniversary.Celebration
+--
+-- Both are FireServer(towerModel), both are gated on Config.Celebration (tier 6),
+-- both run a 120s cooldown in Config.CelebrationRemCd (measured) and lock the
+-- tower with IsCasting for ~5s while the cutscene plays. The buff itself lands
+-- on every tower's Config.OtherDmgBuff - 1 -> 2.1 solo - and holds ~12s.
+--
+-- THE SYNERGY IS TIMING, NOT A WINDOW. Measured both ways:
+--   * two casts ~2s apart  -> nothing. buff stays 1.0, no cutscene.
+--   * two casts ~0.1s apart -> the server fires
+--     Remotes.Towers.BoogieSorcererAnniversary.SynergyCutscene with
+--     (todoModel, yujiModel), and ~14s later OtherDmgBuff hits 6.0
+--     (1 + SynergyBuff 5) = +500% instead of +110%.
+-- The ~14s delay is the cutscene playing; the buff only shows after it ends,
+-- which is why the first attempt looked like a failure.
+--
+-- Remotes.Towers.BoogieSorcererAnniversary still carries SynergyWindowFor /
+-- SynergyWindowEnds / SynergyBlockedUntil / SynergyBuff (5). The window is what
+-- the game's own button pulse reads, but it never showed up for us during a
+-- successful pair, so it is treated as a bonus path, not the mechanism.
+--
+-- Wrapped in a function on purpose - the chunk is already close to the 200
+-- local limit and a dozen more top-level names is a build that does not load.
+Hub.Celebration = (function()
+local Celeb = {}
+
+Celeb.on       = false
+Celeb.pair     = true    -- both ready -> fire them 0.1s apart instead of solo
+Celeb.waveOnly = true    -- a 12s buff is worth nothing between waves
+Celeb.thread   = nil
+Celeb.state    = "idle"
+Celeb._last    = { yuji = 0, todo = 0 }
+Celeb._mobAt   = 0
+Celeb._mobs    = false
+Celeb._pending = nil     -- kept for save-file compatibility, no longer used
+
+local SIDE = {
+    yuji = { at = "RedScarfSorcererAnniversary", tag = "Yuji",
+             remote = "Towers.RedScarfSorcerer.Ability" },
+    todo = { at = "BoogieSorcererAnniversary",   tag = "Todo",
+             remote = "Towers.BoogieSorcererAnniversary.Celebration" },
+}
+local ORDER = { "yuji", "todo" }        -- yuji opens, todo answers
+local NODE  = "BoogieSorcererAnniversary"
+
+-- only ever our own towers: in a public match half the map is somebody else's
+function Celeb.units()
+    local out = {}
+    local root = workspace:FindFirstChild("Towers")
+    if not root then return out end
+    local me = LP.Name
+    for _, m in ipairs(root:GetDescendants()) do
+        if m:IsA("Model") then
+            local cfg = m:FindFirstChild("Config")
+            local at = cfg and cfg:FindFirstChild("AttackType")
+            local own = cfg and cfg:FindFirstChild("Owner")
+            if at and own and own.Value == me then
+                for side, spec in pairs(SIDE) do
+                    if at.Value == spec.at and not out[side] then out[side] = m end
+                end
+            end
+        end
+    end
+    return out
+end
+
+function Celeb.ready(m)
+    local cfg = m and m:FindFirstChild("Config")
+    if not cfg then return false, "no config" end
+    local flag = cfg:FindFirstChild("Celebration")
+    if not flag or not flag.Value then return false, "locked (tier 6)" end
+    local casting = cfg:FindFirstChild("IsCasting")
+    if casting and casting.Value then return false, "casting" end
+    local cd = cfg:FindFirstChild("CelebrationRemCd")
+    if not cd then return false, "no cooldown value" end
+    if cd.Value > 0 then return false, ("cd %ds"):format(math.floor(cd.Value + 0.5)) end
+    return true
+end
+
+-- the window as the server sees it. nil when there is none.
+function Celeb.window()
+    local node = RS.Remotes and RS.Remotes:FindFirstChild(NODE)
+    if not node then return nil end
+    local now = workspace:GetServerTimeNow()
+    local forWhom = node:GetAttribute("SynergyWindowFor")
+    local endsAt = node:GetAttribute("SynergyWindowEnds") or 0
+    local blocked = node:GetAttribute("SynergyBlockedUntil") or 0
+    return forWhom, endsAt - now, blocked - now, node:GetAttribute("SynergyBuff")
+end
+
+function Celeb.fire(side, m)
+    local rem = resolveRemote(SIDE[side].remote)
+    if not rem then return false, "remote missing" end
+    if not m or not m.Parent then return false, "unit left the map" end
+    Celeb._last[side] = os.clock()
+    local ok, err = pcall(function() rem:FireServer(m) end)
+    if not ok then return false, tostring(err) end
+    log(("celebration: %s fired"):format(SIDE[side].tag))
+    return true
+end
+
+-- a wave gate that reads the game, not a timer. Mobs is the live folder; the
+-- two Info flags cover the gap right before the first spawn of a wave.
+function Celeb.inWave()
+    local info = workspace:FindFirstChild("Info")
+    if info then
+        local running = info:FindFirstChild("GameRunning")
+        if running and running.Value ~= true then return false end
+        local spawn = info:FindFirstChild("ShouldSpawn")
+        if spawn and spawn.Value == true then return true end
+    end
+    if os.clock() - Celeb._mobAt > 1 then
+        Celeb._mobAt = os.clock()
+        local any = false
+        local mobs = workspace:FindFirstChild("Mobs")
+        if mobs then
+            for _, m in ipairs(mobs:GetChildren()) do
+                local h = m:FindFirstChildOfClass("Humanoid")
+                if h and h.Health > 0 then any = true break end
+            end
+        end
+        Celeb._mobs = any
+    end
+    return Celeb._mobs
+end
+
+function Celeb.step()
+    local u = Celeb.units()
+    if not u.yuji and not u.todo then
+        Celeb.state = "no anniversary unit on the map"
+        return
+    end
+
+    local forWhom, left, blocked = Celeb.window()
+    local now = os.clock()
+
+    -- 1. a window is open: answer it with whichever unit it names
+    if forWhom and left and left > 0 and (not blocked or blocked <= 0) then
+        local side = forWhom == "Yuji" and "yuji" or (forWhom == "Todo" and "todo" or nil)
+        local m = side and u[side]
+        if m and now - Celeb._last[side] > 2 then
+            local ok, why = Celeb.ready(m)
+            if ok then
+                local fired = Celeb.fire(side, m)
+                Celeb._pending = nil
+                Celeb.state = fired and ("synergy: %s answered the window"):format(SIDE[side].tag)
+                                   or "window open, answer failed"
+                return
+            end
+            Celeb.state = ("window %s, but %s"):format(forWhom, why)
+            return
+        end
+        Celeb.state = ("window %s open %.1fs - no unit to answer"):format(forWhom, left)
+        return
+    end
+
+    -- 2. the partner answer is gone: measured, the window is not what opens the
+    -- synergy - the two casts have to be ~0.1s apart. see 3.
+    Celeb._pending = nil
+
+    if Celeb.waveOnly and not Celeb.inWave() then
+        Celeb.state = "waiting for a wave"
+        return
+    end
+
+    local yOk = u.yuji and Celeb.ready(u.yuji)
+    local tOk = u.todo and Celeb.ready(u.todo)
+
+    -- 3. both ready and pairing is on: fire them back to back, 0.1s apart.
+    -- MEASURED, that is the whole requirement. Two casts 2s apart do nothing
+    -- (buff stays 1, no cutscene). Two casts 0.1s apart make the server fire
+    -- Remotes.Towers.BoogieSorcererAnniversary.SynergyCutscene with
+    -- (todoModel, yujiModel) and ~14s later every tower's OtherDmgBuff lands on
+    -- 6.0 - 1 + 5 from SynergyBuff, i.e. +500% instead of +110%. It arrives
+    -- late because the cutscene plays first, so nothing here judges success by
+    -- reading the buff on the next tick.
+    if Celeb.pair and yOk and tOk and now - Celeb._last.yuji > 2 then
+        local fired = Celeb.fire("yuji", u.yuji)
+        if fired then
+            task.wait(0.1)
+            Celeb.fire("todo", u.todo)
+            Celeb.state = "pair fired - synergy lands after the cutscene"
+        else
+            Celeb.state = "could not fire Yuji"
+        end
+        return
+    end
+
+    -- 4. otherwise whoever is ready fires on its own cooldown
+    for _, side in ipairs(ORDER) do
+        local m = u[side]
+        if m and now - Celeb._last[side] > 2 then
+            local ok = Celeb.ready(m)
+            if ok then
+                Celeb.fire(side, m)
+                Celeb.state = ("%s fired solo"):format(SIDE[side].tag)
+                return
+            end
+        end
+    end
+
+    Celeb.state = "on cooldown"
+end
+
+function Celeb.statusLine()
+    local u = Celeb.units()
+    local parts = {}
+    for _, side in ipairs(ORDER) do
+        local m = u[side]
+        if m then
+            local ok, why = Celeb.ready(m)
+            parts[#parts + 1] = ("%s %s"):format(SIDE[side].tag, ok and "ready" or why)
+        end
+    end
+    if #parts == 0 then parts[1] = "nothing placed" end
+    local forWhom, left = Celeb.window()
+    if forWhom and left and left > 0 then
+        parts[#parts + 1] = ("WINDOW %s %.1fs"):format(forWhom, left)
+    end
+    if Celeb.on then parts[#parts + 1] = Celeb.state end
+    return table.concat(parts, "  |  ")
+end
+
+function Celeb.tick()
+    if Celeb.thread then return end
+    Celeb.thread = task.spawn(function()
+        while Celeb.on and getgenv().STD_Hub == Hub do
+            local ok, err = pcall(Celeb.step)
+            if not ok then
+                Celeb.state = "error: " .. tostring(err)
+                log("celebration error: " .. tostring(err))
+            end
+            task.wait(0.2)
+        end
+        Celeb.thread = nil
+        Celeb.state = "off"
+    end)
+end
+
+local celebBox = Tabs.Abil:AddRightGroupbox("Celebration", "gift")
+
+celebBox:AddToggle("AutoCeleb", {
+    Text = "auto celebration (Yuji + Todo)",
+    Default = false,
+    Tooltip = "fires Celebration on your anniversary Yuji the moment it is off cooldown. " ..
+              "120s cooldown, ~12s buff, so it is timed to a live wave",
+    Callback = function(v)
+        Celeb.on = v
+        if v then
+            Celeb.tick()
+            setStatus("auto celebration ON - " .. Celeb.statusLine(), "good")
+        else
+            setStatus("auto celebration OFF", "warn")
+        end
+    end,
+})
+
+celebBox:AddToggle("CelebPair", {
+    Text = "pair for the 500% synergy",
+    Default = true,
+    Tooltip = "with the event Todo also placed: both fire 0.1s apart, which is what the server wants. " ..
+              "+500% instead of +110%. off = each fires alone",
+    Callback = function(v)
+        Celeb.pair = v
+        setStatus(v and "synergy pairing ON - Yuji + Todo fire together"
+                      or "synergy pairing OFF - each unit fires alone", v and "good" or "warn")
+    end,
+})
+
+celebBox:AddToggle("CelebWave", {
+    Text = "only during a wave",
+    Default = true,
+    Tooltip = "the buff lasts ~12s, so a cast between waves is a wasted 120s cooldown",
+    Callback = function(v)
+        Celeb.waveOnly = v
+        setStatus(v and "celebration waits for a wave" or "celebration ignores the wave state", nil)
+    end,
+})
+
+celebBox:AddButton({
+    Text = "FIRE NOW",
+    Func = function()
+        local u = Celeb.units()
+        local yOk = u.yuji and Celeb.ready(u.yuji)
+        local tOk = u.todo and Celeb.ready(u.todo)
+        if yOk and tOk and Celeb.pair then
+            Celeb.fire("yuji", u.yuji)
+            task.wait(0.1)
+            Celeb.fire("todo", u.todo)
+            setStatus("pair fired - the 500% lands when the cutscene ends (~14s)", "good")
+            return
+        end
+        for _, side in ipairs(ORDER) do
+            local m = u[side]
+            if m and Celeb.ready(m) then
+                Celeb.fire(side, m)
+                setStatus(SIDE[side].tag .. " Celebration fired (solo, +110%)", "good")
+                return
+            end
+        end
+        setStatus("celebration: nothing ready - " .. Celeb.statusLine(), "warn")
+    end,
+    Tooltip = "manual cast. both ready -> fires the pair 0.1s apart for the synergy",
+})
+
+Hub._celebLabel = celebBox:AddLabel("idle", true)
+
+task.spawn(function()
+    while getgenv().STD_Hub == Hub do
+        if Hub._celebLabel then
+            pcall(function() Hub._celebLabel:SetText(Celeb.statusLine()) end)
+        end
+        task.wait(0.5)
+    end
+end)
+
+return Celeb
+end)()
+
+--=============================================================
 -- DAILY CALENDAR + QUESTS : auto claim
 --=============================================================
 -- Both are plain remote calls, the same two the game's own GUI makes:
